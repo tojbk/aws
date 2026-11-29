@@ -22,7 +22,7 @@
   AUTHORIZED_USERS        能用这个 Bot 的 Telegram 数字 ID, 英文逗号隔开
   AWS_ACCESS_KEY_ID       AWS 访问密钥 ID (IAM 用户, 只要 ec2 + lightsail 权限)
   AWS_SECRET_ACCESS_KEY   AWS 访问密钥
-  AWS_REGION              区域, 可空; 不填就在 Telegram 里选
+  区域不在这里设, 启动后在 Telegram 里选 (不设默认区域)
                           (没有 t2.micro 的区域会自动改用 t3.micro)
 
 启动: python run.py (同目录, 会建虚拟环境、装依赖、验 token)
@@ -36,10 +36,12 @@ import re
 import string
 import sys
 import threading
+import time
 
 import boto3
 import telegram
-from botocore.exceptions import ClientError, NoCredentialsError
+from botocore.exceptions import (ClientError, EndpointConnectionError,
+                                NoCredentialsError)
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (CallbackQueryHandler, CommandHandler, Filters,
                           MessageHandler, Updater)
@@ -87,9 +89,12 @@ SG_NAME = "aws-bot-sg"
 KEY_DIR = "keys"
 
 STATE = {}  # chat_id -> {"step": ..., "kind": ..., "os": ..., "name": ...}
+RESTART_EXIT_CODE = 42  # 机器人在 Telegram 里点了"重启"就用这个码退出,
+# run.py 看到就自动重新启动; 正常重启走 execv, 只有 execv 失败才走这条路
+UPDATER = None  # main() 里填, 重启时先停掉它再换新进程
 
 REGION_FILE = "regions.json"
-REGIONS = {}  # str(chat_id) -> 区域代码, 没选过就用默认 AWS_REGION
+REGIONS = {}  # str(chat_id) -> 区域代码, 没选过就返回 None, 用之前必须先选
 
 
 def load_regions():
@@ -141,11 +146,24 @@ def aws(region=None):
 
 def aws_err(e):
     """把 boto3 报错翻成中文短句。"""
+    if isinstance(e, EndpointConnectionError):
+        return ("连不上这个区域的服务端点: 这个区域可能没有这项服务"
+                "(比如 Lightsail 只在 34 个区域里的 19 个有), "
+                "换个区域再试, 也可能是网络问题。")
     if isinstance(e, ClientError):
         code = e.response.get("Error", {}).get("Code", "?")
         msg = e.response.get("Error", {}).get("Message", "")
         hints = {
-            "AuthFailure": "AWS 密钥不对或已停用, 检查 AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY。",
+            "UnrecognizedClientException": "AWS 密钥不对: AK/SK 拷错了、多了空格引号, "
+                "或者 IAM 里这对密钥被删了/停用了。去 IAM 重新建一对密钥, "
+                "改到 .env 里再重启机器人。",
+            "InvalidClientTokenId": "AWS 密钥不对: AK/SK 拷错了、多了空格引号, "
+                "或者 IAM 里这对密钥被删了/停用了。去 IAM 重新建一对密钥, "
+                "改到 .env 里再重启机器人。",
+            "SignatureDoesNotMatch": "签名不对, 一般是 Secret Key 拷错了或多了空格, "
+                "检查 .env 里的 AWS_SECRET_ACCESS_KEY, 改完重启机器人。",
+            "AuthFailure": "AWS 密钥不对或已停用, 检查 .env 里的 "
+                "AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY, 改完重启机器人。",
             "UnauthorizedOperation": "这个 IAM 用户没有这个操作的权限, 去 IAM 加 ec2 / lightsail 权限。",
             "OptInRequired": "这个区域还没开通 EC2 / Lightsail, 去控制台开一下。",
             "InvalidKeyPair.NotFound": "密钥对不存在。",
@@ -159,31 +177,115 @@ def aws_err(e):
     return str(e)
 
 
+# EC2 全区域后备表: describe_regions(AllRegions=True) 的结果
+# (2026-11-29 核对, 标准分区共 34 个, 不含中国区 / GovCloud)。
+# 正常走现查, 只有现查失败 (比如还没配 AWS 密钥) 时才用这张表,
+# 所以没配好密钥也能先选区域。名字只写中文, 按钮上显示 "香港 ap-east-1"。
+EC2_REGIONS = [
+    ("us-east-1", "弗吉尼亚"),
+    ("us-east-2", "俄亥俄"),
+    ("us-west-1", "北加利福尼亚"),
+    ("us-west-2", "俄勒冈"),
+    ("af-south-1", "开普敦"),
+    ("ap-southeast-4", "墨尔本"),
+    ("ap-east-1", "香港"),
+    ("ap-east-2", "台湾"),
+    ("ap-south-2", "海得拉巴"),
+    ("ap-southeast-3", "雅加达"),
+    ("ap-southeast-5", "马来西亚"),
+    ("ap-southeast-6", "新西兰"),
+    ("ap-south-1", "孟买"),
+    ("ap-northeast-3", "大阪"),
+    ("ap-northeast-2", "首尔"),
+    ("ap-southeast-1", "新加坡"),
+    ("ap-southeast-2", "悉尼"),
+    ("ap-southeast-7", "泰国"),
+    ("ap-northeast-1", "东京"),
+    ("ca-central-1", "加拿大中部"),
+    ("ca-west-1", "卡尔加里"),
+    ("eu-central-1", "法兰克福"),
+    ("eu-west-1", "爱尔兰"),
+    ("eu-west-2", "伦敦"),
+    ("eu-south-1", "米兰"),
+    ("eu-west-3", "巴黎"),
+    ("eu-south-2", "西班牙"),
+    ("eu-north-1", "斯德哥尔摩"),
+    ("eu-central-2", "苏黎世"),
+    ("mx-central-1", "墨西哥中部"),
+    ("me-south-1", "巴林"),
+    ("me-central-1", "阿联酋"),
+    ("il-central-1", "特拉维夫"),
+    ("sa-east-1", "圣保罗"),
+]
+
+
+# 区域中文名 = 后备表里的中文名, 按钮、主菜单、配额、详情都用它显示。
+REGION_CN = dict(EC2_REGIONS)
+
+# 区域分组 (按大洲, 顺序: 美国、亚洲、大洋洲、欧洲、非洲、加拿大、中东、
+# 墨西哥、南美洲)。注意: 新西兰和澳大利亚在地理上属于大洋洲, 不是亚洲,
+# 虽然 AWS 把它们标在 "Asia Pacific (亚太)" 里, 这里按地理单独分一组。
+REGION_GROUPS = [
+    ("美国", ["us-east-1", "us-east-2", "us-west-1", "us-west-2"]),
+    ("亚洲", ["ap-east-1", "ap-east-2", "ap-south-1", "ap-south-2",
+             "ap-northeast-1", "ap-northeast-2", "ap-northeast-3",
+             "ap-southeast-1", "ap-southeast-3", "ap-southeast-5",
+             "ap-southeast-7"]),
+    ("大洋洲", ["ap-southeast-2", "ap-southeast-4", "ap-southeast-6"]),
+    ("欧洲", ["eu-central-1", "eu-central-2", "eu-west-1", "eu-west-2",
+             "eu-west-3", "eu-south-1", "eu-south-2", "eu-north-1"]),
+    ("非洲", ["af-south-1"]),
+    ("加拿大", ["ca-central-1", "ca-west-1"]),
+    ("中东", ["me-south-1", "me-central-1", "il-central-1"]),
+    ("墨西哥", ["mx-central-1"]),
+    ("南美洲", ["sa-east-1"]),
+]
+
+
+def region_cn(code):
+    """区域代码对应的中文名, 没有就直接显示代码。"""
+    return REGION_CN.get(code, code)
+
+
 def list_regions():
-    """现查 AWS 所有已启用的区域, 返回区域代码列表。
-    这里用 us-east-1 只当 describe_regions 的查询端点, 不是默认区域,
-    选出来的区域才是真正用来建机器的。"""
-    session = boto3.session.Session(region_name="us-east-1")
-    regs = session.client("ec2").describe_regions(AllRegions=False)["Regions"]
-    return [r["RegionName"] for r in regs]
+    """EC2 全区域: 优先现查 describe_regions(AllRegions=True),
+    失败 (比如还没配 AWS 密钥) 时用内置的 EC2_REGIONS 表。"""
+    try:
+        session = boto3.session.Session(region_name="us-east-1")
+        regs = session.client("ec2").describe_regions(
+            AllRegions=True)["Regions"]
+        codes = [r["RegionName"] for r in regs]
+        if codes:
+            return codes
+    except Exception:
+        pass
+    return [code for code, _ in EC2_REGIONS]
 
 
 def region_keyboard(chat_id):
-    """区域选择键盘: 所有已启用区域, 当前选中的打勾。"""
-    regs = list_regions()
+    """区域选择第一级: 按大洲分组 (美国、亚洲、欧洲、非洲……),
+    每组显示有几个区域, 当前选中的区域所在组打勾。"""
     cur = region_for(chat_id)
     kb = []
-    row = []
-    for r in regs:
-        label = ("✅ " if r == cur else "") + r
-        row.append(InlineKeyboardButton(
-            label, callback_data="setregion:" + r))
-        if len(row) == 2:
-            kb.append(row)
-            row = []
-    if row:
-        kb.append(row)
+    for i, (name, codes) in enumerate(REGION_GROUPS):
+        mark = " ✅" if cur in codes else ""
+        kb.append([InlineKeyboardButton(
+            "{} ({} 个){}".format(name, len(codes), mark),
+            callback_data="rg:{}".format(i))])
     kb.append([InlineKeyboardButton("⬅️ 回主菜单", callback_data="menu")])
+    return InlineKeyboardMarkup(kb)
+
+
+def region_group_keyboard(chat_id, group_idx):
+    """区域选择第二级: 该分组里的区域, 中文名 + 代码, 当前选中的打勾。"""
+    cur = region_for(chat_id)
+    name, codes = REGION_GROUPS[group_idx]
+    kb = []
+    for code in codes:
+        text = ("✅ " if code == cur else "") + region_cn(code)
+        kb.append([InlineKeyboardButton(
+            text, callback_data="setregion:" + code)])
+    kb.append([InlineKeyboardButton("⬅️ 返回分组", callback_data="region")])
     return InlineKeyboardMarkup(kb)
 
 
@@ -195,8 +297,27 @@ def main_menu():
          InlineKeyboardButton("📋 Lightsail 列表", callback_data="ls_list")],
         [InlineKeyboardButton("📊 查配额 / 免费额度", callback_data="quota")],
         [InlineKeyboardButton("🌍 切换区域", callback_data="region")],
+        [InlineKeyboardButton("🔄 重启机器人", callback_data="restart")],
     ]
     return InlineKeyboardMarkup(kb)
+
+
+def restart_bot():
+    """在后台线程里重启机器人: 先停掉轮询, 再用新进程替换当前进程。
+    execv 失败 (极少见) 就用退出码 42 退出, run.py 会自动重新启动。"""
+    def _do_restart():
+        time.sleep(1)  # 让"正在重启"的提示先发出去
+        try:
+            if UPDATER is not None:
+                UPDATER.stop()
+        except Exception:
+            pass
+        try:
+            os.execv(sys.executable,
+                     [sys.executable, os.path.abspath(__file__)] + sys.argv[1:])
+        except Exception:
+            sys.exit(RESTART_EXIT_CODE)
+    threading.Thread(target=_do_restart, daemon=True).start()
 
 
 def back_menu():
@@ -204,10 +325,19 @@ def back_menu():
         [[InlineKeyboardButton("⬅️ 回主菜单", callback_data="menu")]])
 
 
-def os_menu(kind):
-    kb = [[InlineKeyboardButton(v["label"], callback_data="os:{}:{}".format(kind, k))]
-          for k, v in OS_CHOICES.items()]
-    kb.append([InlineKeyboardButton("⬅️ 回主菜单", callback_data="menu")])
+def os_menu(kind, family=None):
+    """选系统。family 给了就只显示这个家族的系统
+    (Lightsail 选了套餐之后, 套餐是 Linux 的就只显示 Linux 系统)。"""
+    items = [(k, v) for k, v in OS_CHOICES.items()
+             if family is None or v["family"] == family]
+    kb = [[InlineKeyboardButton(v["label"],
+                                callback_data="os:{}:{}".format(kind, k))]
+          for k, v in items]
+    if kind == "ls":
+        kb.append([InlineKeyboardButton("⬅️ 重新选套餐",
+                                        callback_data="ls_new")])
+    else:
+        kb.append([InlineKeyboardButton("⬅️ 回主菜单", callback_data="menu")])
     return InlineKeyboardMarkup(kb)
 
 
@@ -437,29 +567,72 @@ def ls_blueprint(ls, os_key):
     raise RuntimeError("这个区域找不到 {} 的蓝图".format(OS_CHOICES[os_key]["label"]))
 
 
-def ls_bundle(ls, os_key):
-    """在试用档里找最便宜的套餐: Linux ≤$12/月, Windows ≤$22/月。"""
-    limit = LIGHTSAIL_MAX_PRICE[OS_CHOICES[os_key]["family"]]
+def ls_bundle_label(b):
+    """套餐显示成一行中文: $7 · 1GB内存 · 2核 · 40GB盘 · 2TB流量。"""
+    ram = b["ramSizeInGb"]
+    ram_s = "{}GB".format(int(ram)) if float(ram) == int(ram) else "{}GB".format(ram)
+    return "${} · {}内存 · {}核 · {}GB盘 · {}TB流量".format(
+        "{:g}".format(b["price"]), ram_s, b["cpuCount"],
+        b["diskSizeInGb"], b["transferPerMonthInGb"] // 1024)
+
+
+def ls_bundle_options(ls):
+    """两个系统家族的通用型前 3 档, 一次现查 get_bundles 分出来。
+    返回 {"linux": [...], "windows": [...]} (定价页顺序:
+    Linux $5/$7/$12, Windows $9.50/$14/$22)。
+    只取带公网 IPv4 的 (publicIpv4AddressCount==1), 排除 IPv6-only 的
+    便宜档 ($3.50/$8 那种, 没公网 IPv4 没法直接连)。"""
     bundles = ls.get_bundles()["bundles"]
-    ok = [b for b in bundles
-          if b.get("price", 999) <= limit and b.get("isActive", True)]
-    if not ok:
+    out = {}
+    for family in ("linux", "windows"):
+        limit = LIGHTSAIL_MAX_PRICE[family]
+        platform = "LINUX_UNIX" if family == "linux" else "WINDOWS"
+        ok = [b for b in bundles
+              if platform in (b.get("supportedPlatforms") or [])
+              and b.get("isActive", True)
+              and b.get("price", 999) <= limit
+              and b.get("publicIpv4AddressCount", 1) != 0
+              and "ipv6" not in b.get("bundleId", "").lower()]
+        ok.sort(key=lambda b: b["price"])
+        out[family] = ok[:3]
+    return out
+
+
+def ls_bundles(ls, family):
+    """单个家族的通用型前 3 档, 见 ls_bundle_options。"""
+    return ls_bundle_options(ls)[family]
+
+
+def ls_bundle(ls, os_key):
+    """跳过选套餐时的兜底: 在试用档里找最便宜的套餐。"""
+    opts = ls_bundles(ls, OS_CHOICES[os_key]["family"])
+    if not opts:
         raise RuntimeError("这个区域没有免费试用档的套餐")
-    ok.sort(key=lambda b: b["price"])
-    return ok[0]["bundleId"], ok[0]["price"]
+    return opts[0]
 
 
-def ls_create(os_key, name, region=AWS_REGION):
+def ls_create(os_key, name, region=AWS_REGION, bundle=None):
+    """创建 Lightsail。bundle 是用户在 Telegram 里选的套餐 ID,
+    不传 (跳过) 就自动选最便宜的试用档。"""
     clients, err = aws(region)
     if clients is None:
         raise RuntimeError(err)
     ls = clients[1]
     bp = ls_blueprint(ls, os_key)
-    bundle, price = ls_bundle(ls, os_key)
+    if bundle:
+        picked = next((b for b in ls.get_bundles()["bundles"]
+                       if b["bundleId"] == bundle), None)
+        if picked is None:
+            raise RuntimeError("选的套餐在这个区域找不到了, 重新选一个")
+        chosen = picked
+    else:
+        chosen = ls_bundle(ls, os_key)
     ls.create_instances(
         instanceNames=[name], availabilityZone=region + "a",
-        blueprintId=bp, bundleId=bundle)
-    return {"name": name, "blueprint": bp, "bundle": bundle, "price": price}
+        blueprintId=bp, bundleId=chosen["bundleId"])
+    return {"name": name, "blueprint": bp, "bundle": chosen["bundleId"],
+            "price": chosen["price"],
+            "bundle_label": ls_bundle_label(chosen)}
 
 
 def ls_list(region=AWS_REGION):
@@ -515,7 +688,7 @@ def quota_text(region=AWS_REGION):
     if clients is None:
         return "AWS 凭据有问题: {}".format(err)
     ec2, ls, quotas = clients
-    lines = ["📊 配额 / 免费额度 (区域 {})".format(region), ""]
+    lines = ["📊 配额 / 免费额度 (区域 {})".format(region_cn(region)), ""]
     try:
         run = ec2.describe_instances()
         n_running = n_total = 0
@@ -569,7 +742,7 @@ def start(update, context):
         "EC2: t2/t3.micro, 根盘 30GB\n"
         "Lightsail: 试用档, 首 3 个月免费\n"
         "点 🌍 切换区域可以换到 AWS 任意区域。\n"
-        "选下面的操作:".format(region),
+        "选下面的操作:".format(region_cn(region)),
         reply_markup=main_menu())
 
 
@@ -630,7 +803,9 @@ def button(update, context):
         query.answer("没有权限")
         return
     data = query.data
-    if (data not in ("menu", "region") and not data.startswith("setregion:")
+    if (data not in ("menu", "region", "restart", "restart_yes")
+            and not data.startswith("setregion:")
+            and not data.startswith("rg:")
             and not region_for(chat_id)):
         query.edit_message_text(
             "还没选区域, 先选一个 (AWS 全区可选):",
@@ -646,29 +821,93 @@ def button(update, context):
         elif data == "region":
             cur = region_for(chat_id)
             query.edit_message_text(
-                "选区域 (当前: {}):".format(cur or "还没选"),
+                "选区域 (当前: {}):".format(
+                    region_cn(cur) if cur else "还没选"),
                 reply_markup=region_keyboard(chat_id))
+        elif data.startswith("rg:"):
+            idx = int(data.split(":", 1)[1])
+            query.edit_message_text(
+                "选区域 - {}:".format(REGION_GROUPS[idx][0]),
+                reply_markup=region_group_keyboard(chat_id, idx))
         elif data.startswith("setregion:"):
             code = data.split(":", 1)[1]
             REGIONS[str(chat_id)] = code
             save_regions()
             query.edit_message_text(
-                "区域已切换到 {}, 之后创建、列表、查配额都用这个区域。".format(code),
+                "区域已切换到 {}, 之后创建、列表、查配额都用这个区域。".format(
+                    region_cn(code)),
                 reply_markup=main_menu())
+        elif data == "restart":
+            query.edit_message_text(
+                "确定重启机器人吗? 重启大概需要几秒, 之后照常用。",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("✅ 确认重启",
+                                         callback_data="restart_yes"),
+                    InlineKeyboardButton("取消", callback_data="menu")]]))
+        elif data == "restart_yes":
+            query.edit_message_text(
+                "正在重启机器人, 稍等几秒, 之后发 /start 就能继续用。")
+            restart_bot()
         elif data in ("ec2_new", "ls_new"):
             kind = "ec2" if data == "ec2_new" else "ls"
-            STATE[chat_id] = {"step": "os", "kind": kind}
-            query.edit_message_text("选系统 (免费套餐内):",
-                                    reply_markup=os_menu(kind))
+            if kind == "ls":
+                clients, err = aws(region_for(chat_id))
+                if clients is None:
+                    raise RuntimeError(err)
+                opts = ls_bundle_options(clients[1])
+                if not opts["linux"] and not opts["windows"]:
+                    raise RuntimeError("这个区域没有免费试用档的套餐")
+                STATE[chat_id] = {"step": "bundle", "kind": kind,
+                                  "bundles": opts}
+                show_bundle_menu(query, STATE[chat_id])
+            else:
+                STATE[chat_id] = {"step": "os", "kind": kind}
+                query.edit_message_text("选系统 (免费套餐内):",
+                                        reply_markup=os_menu(kind))
         elif data.startswith("os:"):
             _, kind, os_key = data.split(":")
-            STATE[chat_id] = {"step": "name", "kind": kind, "os": os_key}
-            query.edit_message_text(
-                "系统: {}\n回复一个名字 (字母数字横线, 3-20 字), "
-                "或点跳过用自动名字:".format(OS_CHOICES[os_key]["label"]),
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("跳过, 用自动名字",
-                                         callback_data="skipname")]]))
+            st = STATE.get(chat_id, {})
+            if (kind == "ls" and st.get("family")
+                    and OS_CHOICES[os_key]["family"] != st["family"]):
+                # 正常点不到 (菜单已经按家族过滤了), 只有点了旧消息的按钮
+                # 才可能到这里: 回套餐那步重选
+                st["step"] = "bundle"
+                STATE[chat_id] = st
+                show_bundle_menu(query, st,
+                                 note="选的系统和套餐不匹配, 重新选套餐:")
+            else:
+                st.update({"step": "name", "kind": kind, "os": os_key})
+                STATE[chat_id] = st
+                ask_name(query, st)
+        elif data.startswith("bundle:"):
+            st = STATE.get(chat_id, {})
+            if st.get("step") != "bundle":
+                query.edit_message_text("选下面的操作:",
+                                        reply_markup=main_menu())
+            else:
+                bid = data.split(":", 1)[1]
+                if bid == "auto":
+                    st["bundle"] = None
+                    st["bundle_label"] = None
+                    st["family"] = None
+                else:
+                    picked = None
+                    fam = None
+                    for family, opts in st.get("bundles", {}).items():
+                        for b in opts:
+                            if b["bundleId"] == bid:
+                                picked, fam = b, family
+                    if picked is None:
+                        raise RuntimeError("这个套餐找不到了, 重新选一个")
+                    st["bundle"] = bid
+                    st["bundle_label"] = ls_bundle_label(picked)
+                    st["family"] = fam
+                st["step"] = "os"
+                STATE[chat_id] = st
+                query.edit_message_text(
+                    "选系统 (套餐: {}):".format(
+                        st.get("bundle_label") or "自动选最便宜的"),
+                    reply_markup=os_menu("ls", family=st.get("family")))
         elif data == "skipname":
             st = STATE.get(chat_id, {})
             st["name"] = "{}-{}".format(st.get("os", "vm"), rand_suffix())
@@ -742,19 +981,64 @@ def button(update, context):
                                 reply_markup=back_menu())
 
 
-def show_confirm(query, st):
+def show_bundle_menu(query, st, note=""):
+    """Lightsail 先选套餐: 两个家族的通用型前 3 档 + 跳过。
+    套餐定了系统家族, 后面选系统时只显示这个家族的系统。"""
+    opts = st.get("bundles", {})
+    kb = []
+    for family, fname in (("linux", "Linux"), ("windows", "Windows")):
+        for b in opts.get(family, []):
+            kb.append([InlineKeyboardButton(
+                "{} {}".format(fname, ls_bundle_label(b)),
+                callback_data="bundle:" + b["bundleId"])])
+    kb.append([InlineKeyboardButton("⏭ 跳过, 自动选最便宜的",
+                                    callback_data="bundle:auto")])
+    kb.append([InlineKeyboardButton("⬅️ 回主菜单", callback_data="menu")])
+    text = "选套餐 (先选定价, 再选系统):"
+    if note:
+        text = note + "\n" + text
+    query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(kb))
+
+
+def ask_name(query, st):
+    """创建流程里问名字; Lightsail 的话先告诉用户套餐选了什么
+    (或跳过自动选最便宜的)。"""
+    lines = ["系统: {}".format(OS_CHOICES[st["os"]]["label"])]
+    if st["kind"] == "ls":
+        lines.append("套餐: {}".format(
+            st.get("bundle_label") or "自动选最便宜的"))
+    lines.append("回复一个名字 (字母数字横线, 3-20 字), 或点跳过用自动名字:")
+    query.edit_message_text(
+        "\n".join(lines),
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("跳过, 用自动名字",
+                                 callback_data="skipname")]]))
+
+
+def confirm_text(st, chat_id):
+    """确认页的文字, 两条路 (打字输名字 / 跳过用自动名字) 共用,
+    保证 Lightsail 的套餐两边都显示。"""
     kind = "EC2" if st["kind"] == "ec2" else "Lightsail"
     if st["kind"] == "ec2":
         spec = "机型 t2/t3.micro (自动选本区域免费的), 根盘 30GB gp3"
     else:
-        spec = "套餐 试用档 (Linux ≤$12/月, Windows ≤$22/月), 首 3 个月免费"
+        spec = "套餐 {} (首 3 个月免费)".format(
+            st.get("bundle_label") or "自动选最便宜的试用档")
+    return ("确认创建?\n类型: {}\n系统: {}\n名字: {}\n区域: {}\n{}".format(
+        kind, OS_CHOICES[st["os"]]["label"], st["name"],
+        region_cn(region_for(chat_id)), spec))
+
+
+def confirm_keyboard():
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ 确认创建", callback_data="confirm"),
+        InlineKeyboardButton("取消", callback_data="menu")]])
+
+
+def show_confirm(query, st):
     query.edit_message_text(
-        "确认创建?\n类型: {}\n系统: {}\n名字: {}\n区域: {}\n{}".format(
-            kind, OS_CHOICES[st["os"]]["label"], st["name"],
-            region_for(query.message.chat_id), spec),
-        reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton("✅ 确认创建", callback_data="confirm"),
-            InlineKeyboardButton("取消", callback_data="menu")]]))
+        confirm_text(st, query.message.chat_id),
+        reply_markup=confirm_keyboard())
 
 
 def show_ec2_list(query):
@@ -782,7 +1066,7 @@ def show_ec2_detail(query, iid):
                 iid, name, os_key, i.get("InstanceType", ""),
                 i["State"]["Name"], i.get("PublicIpAddress", "-"),
                 i.get("PrivateIpAddress", "-"),
-                region_for(query.message.chat_id))
+                region_cn(region_for(query.message.chat_id)))
     kb = [
         [InlineKeyboardButton("▶️ 开机", callback_data="ec2:{}:start".format(iid)),
          InlineKeyboardButton("⏸ 关机", callback_data="ec2:{}:stop".format(iid)),
@@ -824,7 +1108,7 @@ def show_ls_detail(query, name):
                 name, i.get("blueprintId", ""), i.get("bundleId", ""),
                 i.get("state", {}).get("name", "?"),
                 i.get("publicIpAddress", "-"), i.get("username", "-"),
-                region_for(query.message.chat_id))
+                region_cn(region_for(query.message.chat_id)))
     kb = [
         [InlineKeyboardButton("▶️ 开机", callback_data="ls:{}:start".format(name)),
          InlineKeyboardButton("⏸ 关机", callback_data="ls:{}:stop".format(name)),
@@ -848,16 +1132,18 @@ def do_create(chat_id, bot, st):
                 "系统: {}\n区域: {}\n密钥: {} (Windows 密码解密要用, 别删)\n"
                 "IP 要等开机完成, 点 EC2 列表查看。".format(
                     r["id"], r["type"], st["name"],
-                    OS_CHOICES[st["os"]]["label"], region, r["key"]),
+                    OS_CHOICES[st["os"]]["label"], region_cn(region),
+                    r["key"]),
                 reply_markup=main_menu())
         else:
-            r = ls_create(st["os"], st["name"], region)
+            r = ls_create(st["os"], st["name"], region,
+                          bundle=st.get("bundle"))
             bot.send_message(
                 chat_id,
-                "✅ Lightsail 已创建: {}\n蓝图: {}\n套餐: {} (${}/月, 首 3 个月免费)\n"
+                "✅ Lightsail 已创建: {}\n蓝图: {}\n套餐: {}\n"
                 "区域: {}\nIP 要等开机完成, 点 Lightsail 列表查看。".format(
-                    st["name"], r["blueprint"], r["bundle"], r["price"],
-                    region),
+                    st["name"], r["blueprint"], r["bundle_label"],
+                    region_cn(region)),
                 reply_markup=main_menu())
     except (ClientError, RuntimeError) as e:
         bot.send_message(chat_id, "创建失败: {}".format(aws_err(e)),
@@ -918,19 +1204,17 @@ def on_text(update, context):
     st["step"] = "confirm"
     STATE[chat_id] = st
     update.message.reply_text(
-        "确认创建?\n类型: {}\n系统: {}\n名字: {}\n区域: {}".format(
-            "EC2" if st["kind"] == "ec2" else "Lightsail",
-            OS_CHOICES[st["os"]]["label"], name, region_for(chat_id)),
-        reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton("✅ 确认创建", callback_data="confirm"),
-            InlineKeyboardButton("取消", callback_data="menu")]]))
+        confirm_text(st, chat_id),
+        reply_markup=confirm_keyboard())
 
 
 def main():
+    global UPDATER
     if not BOT_TOKEN:
         print("BOT_TOKEN 为空, 先在 .env 里填好再启动")
         sys.exit(1)
     updater = Updater(BOT_TOKEN, use_context=True)
+    UPDATER = updater
     dp = updater.dispatcher
     dp.add_handler(CommandHandler("start", start))
     dp.add_handler(CommandHandler("help", help_cmd))

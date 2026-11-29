@@ -19,7 +19,7 @@
   AUTHORIZED_USERS       你的 Telegram 数字 ID, 多个用英文逗号隔开
   AWS_ACCESS_KEY_ID      AWS 访问密钥 ID
   AWS_SECRET_ACCESS_KEY  AWS 访问密钥
-  AWS_REGION             区域, 可空; 不填就在 Telegram 里选 (不设默认区域)
+  区域不在这里问, 启动后在 Telegram 里选 (不设默认区域)
 """
 
 import getpass
@@ -27,19 +27,20 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
+RESTART_EXIT_CODE = 42  # aws_bot.py 里点了"重启"就用这个码退出, 这里自动重起
 ENV_FILE = os.path.join(ROOT, ".env")
 KEYS = ["BOT_TOKEN", "AUTHORIZED_USERS", "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY", "AWS_REGION"]
+        "AWS_SECRET_ACCESS_KEY"]
 PROMPTS = {
     "BOT_TOKEN": "Telegram BOT_TOKEN: ",
     "AUTHORIZED_USERS": "你的 Telegram 数字 ID AUTHORIZED_USERS (多个用英文逗号隔开): ",
     "AWS_ACCESS_KEY_ID": "AWS 访问密钥 ID: ",
     "AWS_SECRET_ACCESS_KEY": "AWS 访问密钥: ",
-    "AWS_REGION": "AWS 区域 (可回车跳过, 在 Telegram 里选): ",
 }
 SECRET_KEYS = {"BOT_TOKEN", "AWS_SECRET_ACCESS_KEY"}
 
@@ -102,6 +103,19 @@ def install_deps(py):
         run([py, "-m", "pip", "install", "-r", "requirements.txt"])
     run([py, "-m", "pip", "install",
          "urllib3==1.26.18", "setuptools==69.5.1"])
+    # cryptography 只用来在机器人里直接解 Windows 密码, 是可选的,
+    # 装不上也不影响机器人运行 (会改走 AWS 控制台手动解密)。
+    # 32 位 Python 常常没有对应轮子, pip 会改从源码编, 需要 Rust 工具链,
+    # 编失败就跳过, 别卡住启动。
+    print("尝试安装 cryptography (可选, 只用于机器人内解密 Windows 密码)...")
+    r = subprocess.run(
+        [py, "-m", "pip", "install", "cryptography"],
+        cwd=ROOT, capture_output=True, text=True)
+    if r.returncode == 0:
+        print("cryptography 已安装")
+    else:
+        print("cryptography 没装上 (这台 Python 可能没有对应轮子), 不影响使用:")
+        print("  Windows 密码改去 AWS 控制台, 用 keys/ 里的 .pem 手动解密。")
 
 
 def ensure_imghdr(py):
@@ -127,7 +141,10 @@ def load_env_file():
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 k, v = line.split("=", 1)
-                env[k.strip()] = v.strip()
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    v = v[1:-1]
+                env[k.strip()] = v
         print("已从 .env 读取配置")
     return env
 
@@ -136,9 +153,7 @@ def prompt_missing(env):
     for key in KEYS:
         if env.get(key):
             continue
-        if key == "AWS_REGION":
-            value = input(PROMPTS[key]).strip()
-        elif key in SECRET_KEYS:
+        if key in SECRET_KEYS:
             value = getpass.getpass(PROMPTS[key]).strip()
         else:
             value = input(PROMPTS[key]).strip()
@@ -148,6 +163,14 @@ def prompt_missing(env):
         sys.exit(1)
     if not env.get("AWS_ACCESS_KEY_ID") or not env.get("AWS_SECRET_ACCESS_KEY"):
         print("警告: AWS 密钥没填, 机器人能启动但查不到机器, 先继续")
+    return env
+
+
+def drop_stale_region(env):
+    """旧 .env 里可能还留着 AWS_REGION, 区域现在只在 Telegram 里选,
+    这里直接丢掉, 别让它悄悄变成默认区域。"""
+    if env.pop("AWS_REGION", None):
+        print("注意: .env 里的 AWS_REGION 已忽略, 区域改在 Telegram 里选。")
     return env
 
 
@@ -194,29 +217,78 @@ def check_bot_token(token):
         sys.exit(1)
 
 
+def check_aws_keys(py, env):
+    """启动前先用 STS 验一下 AWS 密钥, 密钥不对就直接说清楚再退出,
+    别等到创建机器时才报一串英文。
+    只有明确是密钥问题才退出, 网络不通之类的先警告继续启动。"""
+    ak, sk = env.get("AWS_ACCESS_KEY_ID", ""), env.get("AWS_SECRET_ACCESS_KEY", "")
+    if not ak or not sk:
+        return
+    print("正在校验 AWS 密钥...")
+    full_env = dict(os.environ)
+    full_env.update(env)
+    code = ("import boto3; "
+            "print(boto3.client('sts', region_name='us-east-1')"
+            ".get_caller_identity()['Account'])")
+    try:
+        r = subprocess.run([py, "-c", code], cwd=ROOT, env=full_env,
+                           capture_output=True, text=True, timeout=20)
+    except Exception as e:
+        print("校验 AWS 密钥时出问题 ({}), 跳过校验直接启动。".format(e))
+        return
+    if r.returncode == 0:
+        print("AWS 密钥有效 (账号 {})".format(r.stdout.strip()))
+        return
+    err = r.stderr or ""
+    if any(c in err for c in ("UnrecognizedClientException",
+                              "InvalidClientTokenId",
+                              "SignatureDoesNotMatch", "AuthFailure")):
+        print("AWS 密钥不对, AWS 拒绝了这对密钥。")
+        print("原因一般是: AK/SK 拷错了 / 多了空格引号 / IAM 里这对密钥被删了或停用了。")
+        print("办法: 去 AWS 控制台 IAM -> 用户 -> 安全凭证, 重新创建一对访问密钥,")
+        print("改到 .env 的 AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY 这两行再重跑。")
+        sys.exit(1)
+    print("校验 AWS 密钥没通过, 先继续启动, 创建机器时再看报错。")
+    if err.strip():
+        print("  " + err.strip().splitlines()[-1])
+
+
+def launch_bot(py, full_env):
+    """启动 aws_bot.py; 退出码 42 表示机器人在 Telegram 里点了重启,
+    等 2 秒自动重新启动; 其他非零退出码按常见原因提示后退出。"""
+    while True:
+        try:
+            subprocess.check_call(
+                [py, os.path.join(ROOT, "aws_bot.py")],
+                cwd=ROOT, env=full_env)
+            return
+        except subprocess.CalledProcessError as e:
+            if e.returncode == RESTART_EXIT_CODE:
+                print("机器人要求重启, 2 秒后重新启动...")
+                time.sleep(2)
+                continue
+            print("")
+            print("机器人退出了, 退出码 {}。".format(e.returncode))
+            print("常见原因:")
+            print("  - BOT_TOKEN 无效: Telegram 报 Unauthorized, 按上面 token 那段提示换 token")
+            print("  - AWS 密钥不对: 看 Telegram 里的报错, 去 IAM 重新建一对密钥")
+            print("  - 网络问题: 连不上 api.telegram.org 或 AWS, 换个网络再试")
+            sys.exit(e.returncode)
+
+
 def main():
     os.chdir(ROOT)
     py = ensure_venv()
     install_deps(py)
     ensure_imghdr(py)
-    env = prompt_missing(load_env_file())
+    env = drop_stale_region(prompt_missing(load_env_file()))
     maybe_save(env)
     check_bot_token(env.get("BOT_TOKEN", ""))
     print("启动 aws_bot.py ... (关掉本窗口即停止机器人)")
     full_env = dict(os.environ)
     full_env.update(env)
-    try:
-        subprocess.check_call(
-            [py, os.path.join(ROOT, "aws_bot.py")],
-            cwd=ROOT, env=full_env)
-    except subprocess.CalledProcessError as e:
-        print("")
-        print("机器人退出了, 退出码 {}。".format(e.returncode))
-        print("常见原因:")
-        print("  - BOT_TOKEN 无效: Telegram 报 Unauthorized, 按上面 token 那段提示换 token")
-        print("  - AWS 密钥不对: 看 Telegram 里的报错, 去 IAM 重新建一对密钥")
-        print("  - 网络问题: 连不上 api.telegram.org 或 AWS, 换个网络再试")
-        sys.exit(e.returncode)
+    check_aws_keys(py, env)
+    launch_bot(py, full_env)
 
 
 if __name__ == "__main__":
